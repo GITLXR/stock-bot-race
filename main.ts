@@ -1,69 +1,63 @@
 /*
- * Version 3 buys each symbol's core in three tranches of 6% of starting equity
- * on live batches 1, 60, and 120. A 250 bp loss from average core entry retires it.
- * NVDAX and TSLAX also buy five-minute dips with a one-minute uptick. The
- * first tranche spends 60% of the sleeve budget, and a further 25 bp dip
- * can add 80%. Take half at +30 bp and close at the median or +50 bp,
- * whichever comes first. Stop at -120 bp or after 300 batches.
- * From peak equity, 8% drawdown cuts the entry budget from 20% to 10%,
- * 12% blocks sleeve buys, and 18% liquidates both books permanently.
+ * Build the core in three tranches and retire a symbol's core after a 250 bp loss.
+ * On NVDAX and TSLAX, buy dips below the five-minute median and add on weakness.
+ * Trim the sleeve at +30 bp and exit on median recovery, +50 bp, -120 bp, or timeout.
+ * Drawdowns from peak equity halve fresh sleeve budgets at 8%, block sleeve buys
+ * at 12%, and trigger permanent liquidation of both books at 18%.
+ * Each book stores its average entry price as an exact fraction so partial sales preserve it exactly.
+ * Order intents with no fill report expire when the bot applies a fill for a later order on the same symbol.
  */
 import { BPS, runBars, type Fill, type OrderInput } from './vendor/makefun-bars.ts';
 
 type Tag = 'core' | 'sleeve' | 'sleeve-add';
-interface Intent {
-  id: string;
-  tag: Tag;
-  budget: bigint;
-}
+type Intent = { id: string; tag: Tag; budget: bigint };
+type Book = { qty: bigint; numerator: bigint; denominator: bigint };
+type Sleeve = Book & { budget: bigint; opened: number; added: boolean; halfExited: boolean };
+type History = {
+  closes: number[];
+  fiveMinute: number[];
+  pending: Intent[];
+  core: Book;
+  stopped: boolean;
+  sleeve: Sleeve | undefined;
+};
 
-function book() {
-  // Keep the average as a fraction so partial sales preserve it exactly.
+function newBook(): Book {
   return { qty: 0n, numerator: 0n, denominator: 1n };
 }
 
-function symbolState(symbol: string) {
-  return {
-    closes: [] as number[],
-    fiveMinute: [] as number[],
-    pending: [] as Intent[],
-    core: book(),
-    stopped: false,
-    sleeve: symbol === 'NVDAX' || symbol === 'TSLAX' ? {
-      ...book(), budget: 0n, opened: 0, added: false, halfExited: false,
-    } : undefined,
-  };
+function newHistory(symbol: string): History {
+  const sleeve = symbol === 'NVDAX' || symbol === 'TSLAX'
+    ? { ...newBook(), budget: 0n, opened: 0, added: false, halfExited: false }
+    : undefined;
+  return { closes: [], fiveMinute: [], pending: [], core: newBook(), stopped: false, sleeve };
 }
 
-type SymbolState = ReturnType<typeof symbolState>;
-
-function applyFill(history: SymbolState, fill: Fill) {
-  const queue = history.pending;
-  const index = queue.findIndex(intent => intent.id === fill.client_id);
+function applyFill(state: History, fill: Fill) {
+  const index = state.pending.findIndex(intent => intent.id === fill.client_id);
   if (index < 0) return;
-  // Earlier intents without a report expire, including on same-symbol orders.
-  const intent = queue.splice(0, index + 1)[index]!;
+  const intent = state.pending[index];
+  state.pending.splice(0, index + 1);
   if (fill.status !== 'filled') return;
 
-  const sleeve = history.sleeve;
-  const holding = intent.tag === 'core' ? history.core : sleeve!;
-  const qty = BigInt(fill.qty);
+  const sleeve = state.sleeve;
+  const holding = intent.tag === 'core' ? state.core : sleeve!;
+  const q = BigInt(fill.qty);
   if (fill.side === 'sell') {
-    holding.qty -= qty;
+    holding.qty -= q;
     if (sleeve && holding === sleeve && holding.qty > 0n) sleeve.halfExited = true;
     return;
   }
 
+  const price = BigInt(fill.price);
   if (holding.qty === 0n) {
-    holding.numerator = BigInt(fill.price);
+    holding.numerator = price;
     holding.denominator = 1n;
   } else {
-    holding.numerator = holding.numerator * holding.qty
-      + BigInt(fill.price) * qty * holding.denominator;
-    holding.denominator *= holding.qty + qty;
+    holding.numerator = holding.numerator * holding.qty + price * q * holding.denominator;
+    holding.denominator *= holding.qty + q;
   }
-  holding.qty += qty;
-
+  holding.qty += q;
   if (intent.tag === 'sleeve') {
     sleeve!.budget = intent.budget;
     sleeve!.opened = fill.fill_bar;
@@ -74,7 +68,7 @@ function applyFill(history: SymbolState, fill: Fill) {
   }
 }
 
-const histories = new Map<string, SymbolState>();
+const histories = new Map<string, History>();
 let initialEquity = 0n;
 let peak = 0n;
 let liveBatch = 0;
@@ -83,7 +77,7 @@ let halted = false;
 await runBars({
   onHello(state) {
     initialEquity = peak = state.equity;
-    for (const { symbol } of state.hello.symbols) histories.set(symbol, symbolState(symbol));
+    for (const { symbol } of state.hello.symbols) histories.set(symbol, newHistory(symbol));
   },
 
   onBatch(state, batch) {
@@ -103,13 +97,13 @@ await runBars({
       if (history.closes.length % 5 !== 0) continue;
       history.fiveMinute.push(close);
       if (!history.sleeve || history.fiveMinute.length < 21) continue;
-      const previous = history.fiveMinute.slice(-21, -1).sort((a, b) => a - b);
-      medians.set(bar.symbol, (previous[9]! + previous[10]!) / 2);
+      const prev = history.fiveMinute.slice(-21, -1).sort((a, b) => a - b);
+      medians.set(bar.symbol, (prev[9] + prev[10]) / 2);
     }
 
     const orders: OrderInput[] = [];
     if (state.warmingUp) return orders;
-    liveBatch++;
+    liveBatch += 1;
 
     const caps = state.hello.caps;
     const limit = Math.min(16, caps.max_orders_per_bar);
@@ -118,7 +112,7 @@ await runBars({
       orders.push({ ...order, client_id: id });
       histories.get(order.symbol)!.pending.push({ id, tag, budget });
     }
-    function sell(symbol: string, tag: 'core' | 'sleeve', qty: bigint) {
+    function sell(symbol: string, tag: Tag, qty: bigint) {
       if (qty > 0n && orders.length < limit) {
         send({ symbol, side: 'sell', qty, max_slippage_bps: 100 }, tag);
       }
@@ -127,7 +121,7 @@ await runBars({
     for (const [symbol, history] of histories) {
       const close = state.close(symbol);
       const { core, sleeve } = history;
-      if (core.qty && close !== null && close * core.denominator * BPS <= core.numerator * 9750n) {
+      if (core.qty !== 0n && close !== null && close * core.denominator * BPS <= core.numerator * 9750n) {
         history.stopped = true;
       }
       if (halted || history.stopped) sell(symbol, 'core', core.qty);
@@ -138,31 +132,31 @@ await runBars({
       }
       const median = medians.get(symbol);
       if (median === undefined || close === null) continue;
-      const marked = close * sleeve.denominator * BPS;
-      if (Number(close) >= median || marked >= sleeve.numerator * 10050n
-        || marked <= sleeve.numerator * 9880n || batch.seq - sleeve.opened >= 300) {
+      const markedPrice = close * sleeve.denominator * BPS;
+      if (Number(close) >= median || markedPrice >= sleeve.numerator * 10050n ||
+          markedPrice <= sleeve.numerator * 9880n || batch.seq - sleeve.opened >= 300) {
         sell(symbol, 'sleeve', sleeve.qty);
-      } else if (!sleeve.halfExited && marked >= sleeve.numerator * 10030n) {
+      } else if (!sleeve.halfExited && markedPrice >= sleeve.numerator * 10030n) {
         sell(symbol, 'sleeve', sleeve.qty / 2n);
       }
     }
-
     if (halted) return orders;
+
     const minimum = BigInt(state.hello.fees.min_notional_quote_units);
     const maxValue = state.equity * BigInt(Math.min(5000, caps.max_weight_bps)) / BPS;
     const reserved = new Map<string, bigint>();
     const open = new Set(state.positions.keys());
     let cash = state.cash;
-
     function buy(symbol: string, tag: Tag, target: bigint, budget = 0n) {
-      if (orders.length >= limit || (!open.has(symbol) && open.size >= caps.max_open_positions)) return;
+      if (orders.length >= limit) return;
+      if (!open.has(symbol) && open.size >= caps.max_open_positions) return;
       const held = state.value(symbol, state.positions.get(symbol)?.qty ?? 0n);
-      const pending = reserved.get(symbol) ?? 0n;
-      const room = maxValue - held - pending;
+      const pend = reserved.get(symbol) ?? 0n;
+      const room = maxValue - held - pend;
       const size = target < room ? target : room;
       if (size <= 0n || size < minimum || cash < size || state.impactBps(symbol, size) === null) return;
       send({ symbol, side: 'buy', notional_quote_units: size, max_slippage_bps: 100 }, tag, budget);
-      reserved.set(symbol, pending + size);
+      reserved.set(symbol, pend + size);
       cash -= size;
       open.add(symbol);
     }
@@ -181,13 +175,13 @@ await runBars({
       const close = state.close(symbol)!;
       if (sleeve.qty === 0n) {
         const budget = state.equity * (drawdownAt(8n) ? 10n : 20n) / 100n;
-        const previous = history.closes[history.closes.length - 2]!;
-        if (Number(close) * 10000 <= median * 9950 && Number(close) > previous && cash >= budget) {
+        const prevClose = history.closes[history.closes.length - 2];
+        if (Number(close) * 10000 <= median * 9950 && Number(close) > prevClose && cash >= budget) {
           buy(symbol, 'sleeve', budget * 60n / 100n, budget);
         }
-      } else if (!sleeve.added && !history.pending.some(intent => intent.tag === 'sleeve')
-        && close * sleeve.denominator * BPS <= sleeve.numerator * 9975n
-        && cash * 10n >= sleeve.budget * 7n) {
+      } else if (!sleeve.added && !history.pending.some(intent => intent.tag === 'sleeve') &&
+                 close * sleeve.denominator * BPS <= sleeve.numerator * 9975n &&
+                 cash * 10n >= sleeve.budget * 7n) {
         buy(symbol, 'sleeve-add', sleeve.budget * 80n / 100n);
       }
     }
