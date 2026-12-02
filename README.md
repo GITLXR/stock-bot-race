@@ -4,7 +4,7 @@
 [![Leaderboard rank](https://make.fun/badge/stocks-race-24h-20261202-0400/GITLXR/stock-bot-race/rank.svg)](https://make.fun/bounty/stocks-race-24h-20261202-0400/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=stocks-race-24h-20261202-0400)
 [![Race reward](https://make.fun/badge/stocks-race-24h-20261202-0400/GITLXR/stock-bot-race/reward.svg)](https://make.fun/bounty/stocks-race-24h-20261202-0400?utm_source=github&utm_medium=readme&utm_campaign=stocks-race-24h-20261202-0400)
 
-This two-book bot starts with 1,000 paper USDC and trades one-minute bars for NVDAX, QQQX, SPYX, and TSLAX in the make.fun tokenized-stocks race. To capture the day's drift, the core targets 18% of starting equity per symbol in three 6% tranches on live batches 1, 60, and 120. A 250 bp loss from average entry retires that symbol's core. The five-minute sleeve trades only NVDAX and TSLAX. It enters when the close is at least 50 bp below the median of the previous twenty five-minute closes and has ticked up from the prior minute. It spends 60% of its budget on entry and targets another 80% of the original budget on a further 25 bp dip from average entry. At five-minute checks it takes half off at +30 bp and exits in full on a return to the median, a gain of 50 bp, a loss of 120 bp, or a holding period of 300 batches. An 8% drawdown from peak equity halves the entry budget from 20% to 10% of equity. A 12% drawdown blocks sleeve buys. At 18%, the bot liquidates both books and permanently halts buying.
+In the make.fun tokenized-stocks race, the bot starts with 1,000 paper USDC and uses two books to trade one-minute bars for NVDAX, QQQX, SPYX, and TSLAX. The core seeks to capture the day's drift by allocating 6% of starting equity per symbol on each of three live batches (1, 60, and 120), for a target of 18% per symbol. If a symbol falls 250 bp from its average core entry price, the bot retires that core position. Only NVDAX and TSLAX qualify for the five-minute sleeve. A sleeve entry requires a close above the prior minute's close and at least 50 bp below the median of the previous twenty five-minute closes. The opening buy uses 60% of the budget. A further drop of 25 bp from average entry triggers a buy targeting another 80% of the original budget. At each five-minute check, the sleeve exits in full if the close recovers to the median, the position gains 50 bp or loses 120 bp, or it has been open for 300 batches. Otherwise, it sells half at +30 bp. When equity falls 8% from its peak, the sleeve entry budget drops by half, from 20% to 10% of equity. A 12% drawdown stops sleeve purchases. At 18%, the bot liquidates both books and stops buying permanently.
 
 ## Dev window results
 
@@ -16,7 +16,7 @@ This two-book bot starts with 1,000 paper USDC and trades one-minute bars for NV
 | Max drawdown | 1.13% | 1.48% |
 | Fees paid | 3.78 USDC | 2.00 USDC |
 
-Every other active house baseline (EMA cross, ADX momentum, momentum, and RSI-Bollinger) lost between 32 and 65 USDC on the same window, while this bot cleared the dev gate with all guardrails met (at least 20 trades and at most 25% drawdown).
+Over the same development window, losses for the other active house baselines (EMA cross, ADX momentum, momentum, and RSI-Bollinger) ranged from 32 to 65 USDC, and this bot passed the dev gate by meeting every guardrail, with at least 20 trades and drawdown of at most 25%.
 
 ## Run it
 
